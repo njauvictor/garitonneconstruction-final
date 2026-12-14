@@ -1,7 +1,8 @@
 import Link from "next/link";
 import { Suspense } from "react";
-import { isAdminAuthenticated, adminLogout } from "../actions";
 import { redirect } from "next/navigation";
+import { isAdminAuthenticated, getAdminSessionUser } from "../actions";
+import { AdminLogoutButton } from "@/components/admin-logout";
 
 export const metadata = {
   title: "Admin | Garitonne Construction",
@@ -13,13 +14,15 @@ const navItems = [
   { href: "/admin/projects", label: "Projects" },
   { href: "/admin/services", label: "Services" },
   { href: "/admin/seo", label: "SEO" },
+  { href: "/admin/users", label: "Users" },
 ];
 
 async function AdminGate({ children }: { children: React.ReactNode }) {
   const authed = await isAdminAuthenticated();
   if (!authed) {
-    redirect("/admin/login");
+    redirect("/auth?redirect=/admin");
   }
+  const user = await getAdminSessionUser();
 
   return (
     <div className="min-h-screen bg-zinc-950 text-zinc-100">
@@ -40,14 +43,15 @@ async function AdminGate({ children }: { children: React.ReactNode }) {
             ))}
           </nav>
           <div className="ml-auto flex items-center gap-3 text-xs text-zinc-400">
+            {user?.email && (
+              <span className="hidden max-w-40 truncate sm:inline">
+                {user.email}
+              </span>
+            )}
             <Link href="/" className="hover:text-white" target="_blank">
               View site ↗
             </Link>
-            <form action={adminLogout}>
-              <button className="rounded-lg border border-zinc-700 px-3 py-1.5 hover:bg-zinc-800">
-                Log out
-              </button>
-            </form>
+            <AdminLogoutButton />
           </div>
         </div>
       </header>

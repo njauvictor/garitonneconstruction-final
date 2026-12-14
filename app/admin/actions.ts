@@ -1,10 +1,8 @@
 "use server";
 
-import { cookies } from "next/headers";
 import { revalidatePath } from "next/cache";
 import { updateTag } from "next/cache";
 import { redirect } from "next/navigation";
-import { createHash } from "node:crypto";
 import {
   upsertProject,
   upsertService,
@@ -16,54 +14,55 @@ import {
 } from "@/lib/db";
 import { CACHE_TAGS } from "@/lib/data";
 import { uploadImage, isStorageConfigured } from "@/lib/s3";
+import { auth, isAuthConfigured } from "@/lib/auth/server";
 
-// ── Optional admin gate ─────────────────────────────────────────────
-// If ADMIN_PASSWORD is set in env, admin requires a session cookie.
-// If unset, the panel is open (as requested: "no auth for now").
+// ── Admin authorization ─────────────────────────────────────────────
+// Admin requires a signed-in Neon Auth (Better Auth) session with the
+// "admin" role. ADMIN_EMAIL env var acts as a bootstrap override.
+// If Neon Auth is not configured, admin falls back to open access
+// (or ADMIN_PASSWORD if that legacy var is set — see isAdminAuthenticated).
 
-const SESSION_COOKIE = "gc_admin_session";
+export type SessionUser = {
+  id: string;
+  email?: string | null;
+  name?: string | null;
+  role?: unknown;
+};
 
-function expectedToken(): string | null {
-  const pw = process.env.ADMIN_PASSWORD;
-  if (!pw) return null;
-  return createHash("sha256").update(`gc-admin:${pw}`).digest("hex");
+export async function getAdminSessionUser(): Promise<SessionUser | null> {
+  if (!isAuthConfigured) return null;
+  const { data: session } = await auth.getSession();
+  return (session?.user as SessionUser | undefined) ?? null;
+}
+
+function hasAdminRole(user: SessionUser): boolean {
+  const role = user.role;
+  const roles = Array.isArray(role)
+    ? role
+    : String(role ?? "")
+        .split(/[,\s]+/)
+        .filter(Boolean);
+  return roles.includes("admin");
 }
 
 export async function isAdminAuthenticated(): Promise<boolean> {
-  const expected = expectedToken();
-  if (!expected) return true;
-  const store = await cookies();
-  return store.get(SESSION_COOKIE)?.value === expected;
+  if (!isAuthConfigured) {
+    // Fallback for environments without Neon Auth configured
+    return !process.env.ADMIN_PASSWORD;
+  }
+  const user = await getAdminSessionUser();
+  if (!user) return false;
+  const allowed = process.env.ADMIN_EMAIL;
+  if (allowed && user.email?.toLowerCase() === allowed.toLowerCase()) {
+    return true;
+  }
+  return hasAdminRole(user);
 }
 
 async function assertAdmin() {
   if (!(await isAdminAuthenticated())) {
-    throw new Error("Unauthorized");
+    throw new Error("Unauthorized — please sign in at /auth");
   }
-}
-
-export async function adminLogin(formData: FormData) {
-  const expected = expectedToken();
-  if (!expected) redirect("/admin");
-  const password = String(formData.get("password") || "");
-  const token = createHash("sha256").update(`gc-admin:${password}`).digest("hex");
-  if (token !== expected) {
-    redirect("/admin/login?error=1");
-  }
-  const store = await cookies();
-  store.set(SESSION_COOKIE, token, {
-    httpOnly: true,
-    sameSite: "lax",
-    path: "/",
-    maxAge: 60 * 60 * 24 * 7,
-  });
-  redirect("/admin");
-}
-
-export async function adminLogout() {
-  const store = await cookies();
-  store.delete(SESSION_COOKIE);
-  redirect("/admin/login");
 }
 
 // ── Cache invalidation ──────────────────────────────────────────────
@@ -112,7 +111,7 @@ export async function uploadImageAction(
 // ── Projects ────────────────────────────────────────────────────────
 export async function saveProject(input: ProjectInput, oldSlug?: string) {
   await assertAdmin();
-  const id = await upsertProject(input);
+  await upsertProject(input);
   invalidateProjects(oldSlug, input.slug);
   redirect(`/admin/projects/${input.slug}?saved=1`);
 }
@@ -153,4 +152,99 @@ export async function saveSeoPageAction(input: {
   await upsertSeoPage(input.route, input);
   invalidateSeo(input.route);
   redirect("/admin/seo?saved=1");
+}
+
+// ── Users (Neon Auth admin API) ─────────────────────────────────────
+
+export type AdminUser = {
+  id: string;
+  email: string;
+  name: string;
+  role: string;
+  banned?: boolean | null;
+  emailVerified?: boolean | null;
+  createdAt?: string | Date | null;
+};
+
+function authErrorMessage(error: unknown, fallback: string): string {
+  if (error && typeof error === "object" && "message" in error) {
+    const msg = (error as { message?: unknown }).message;
+    if (typeof msg === "string" && msg) return msg;
+  }
+  return fallback;
+}
+
+export async function listAdminUsers(): Promise<{
+  users: AdminUser[];
+  error?: string;
+}> {
+  await assertAdmin();
+  const { data, error } = await auth.admin.listUsers({
+    query: { limit: 200, sortBy: "createdAt", sortDirection: "desc" },
+  });
+  if (error) {
+    return { users: [], error: authErrorMessage(error, "Failed to load users") };
+  }
+  const payload = data as { users?: AdminUser[] } | AdminUser[] | null;
+  const users = Array.isArray(payload) ? payload : (payload?.users ?? []);
+  return { users };
+}
+
+export async function createUserAction(formData: FormData) {
+  await assertAdmin();
+  const name = String(formData.get("name") ?? "").trim();
+  const email = String(formData.get("email") ?? "").trim();
+  const password = String(formData.get("password") ?? "");
+  const role = String(formData.get("role") ?? "user") === "admin" ? "admin" : "user";
+
+  if (!name || !email || password.length < 8) {
+    redirect(`/admin/users?error=${encodeURIComponent("Name, email and a password of 8+ characters are required")}`);
+  }
+
+  const { error } = await auth.admin.createUser({
+    name,
+    email,
+    password,
+    role,
+  });
+  if (error) {
+    redirect(
+      `/admin/users?error=${encodeURIComponent(authErrorMessage(error, "Failed to create user"))}`
+    );
+  }
+  redirect("/admin/users?created=1");
+}
+
+export async function setUserRoleAction(
+  userId: string,
+  role: "user" | "admin"
+): Promise<{ error?: string }> {
+  await assertAdmin();
+  const me = await getAdminSessionUser();
+  if (me?.id === userId && role !== "admin") {
+    return { error: "You cannot remove your own admin role" };
+  }
+  const { error } = await auth.admin.setRole({ userId, role });
+  if (error) {
+    return { error: authErrorMessage(error, "Failed to update role") };
+  }
+  revalidatePath("/admin/users");
+  return {};
+}
+
+export async function deleteUserAction(userId: string) {
+  await assertAdmin();
+  const me = await getAdminSessionUser();
+  if (me?.id === userId) {
+    redirect(
+      `/admin/users?error=${encodeURIComponent("You cannot delete your own account")}`
+    );
+  }
+  const { error } = await auth.admin.removeUser({ userId });
+  if (error) {
+    redirect(
+      `/admin/users?error=${encodeURIComponent(authErrorMessage(error, "Failed to delete user"))}`
+    );
+  }
+  redirect("/admin/users?deleted=1");
 }
