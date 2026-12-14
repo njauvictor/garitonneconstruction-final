@@ -14,7 +14,7 @@ import {
 } from "@/lib/db";
 import { CACHE_TAGS } from "@/lib/data";
 import { uploadImage, isStorageConfigured } from "@/lib/s3";
-import { auth, isAuthConfigured } from "@/lib/auth/server";
+import { auth, authAdmin, isAuthConfigured, type AdminUserRecord } from "@/lib/auth/server";
 
 // ── Admin authorization ─────────────────────────────────────────────
 // Admin requires a signed-in Neon Auth (Better Auth) session with the
@@ -156,15 +156,7 @@ export async function saveSeoPageAction(input: {
 
 // ── Users (Neon Auth admin API) ─────────────────────────────────────
 
-export type AdminUser = {
-  id: string;
-  email: string;
-  name: string;
-  role: string;
-  banned?: boolean | null;
-  emailVerified?: boolean | null;
-  createdAt?: string | Date | null;
-};
+export type AdminUser = AdminUserRecord;
 
 function authErrorMessage(error: unknown, fallback: string): string {
   if (error && typeof error === "object" && "message" in error) {
@@ -179,15 +171,13 @@ export async function listAdminUsers(): Promise<{
   error?: string;
 }> {
   await assertAdmin();
-  const { data, error } = await auth.admin.listUsers({
+  const { data, error } = await authAdmin.listUsers({
     query: { limit: 200, sortBy: "createdAt", sortDirection: "desc" },
   });
   if (error) {
     return { users: [], error: authErrorMessage(error, "Failed to load users") };
   }
-  const payload = data as { users?: AdminUser[] } | AdminUser[] | null;
-  const users = Array.isArray(payload) ? payload : (payload?.users ?? []);
-  return { users };
+  return { users: data?.users ?? [] };
 }
 
 export async function createUserAction(formData: FormData) {
@@ -201,7 +191,7 @@ export async function createUserAction(formData: FormData) {
     redirect(`/admin/users?error=${encodeURIComponent("Name, email and a password of 8+ characters are required")}`);
   }
 
-  const { error } = await auth.admin.createUser({
+  const { error } = await authAdmin.createUser({
     name,
     email,
     password,
@@ -224,7 +214,7 @@ export async function setUserRoleAction(
   if (me?.id === userId && role !== "admin") {
     return { error: "You cannot remove your own admin role" };
   }
-  const { error } = await auth.admin.setRole({ userId, role });
+  const { error } = await authAdmin.setRole({ userId, role });
   if (error) {
     return { error: authErrorMessage(error, "Failed to update role") };
   }
@@ -240,7 +230,7 @@ export async function deleteUserAction(userId: string) {
       `/admin/users?error=${encodeURIComponent("You cannot delete your own account")}`
     );
   }
-  const { error } = await auth.admin.removeUser({ userId });
+  const { error } = await authAdmin.removeUser({ userId });
   if (error) {
     redirect(
       `/admin/users?error=${encodeURIComponent(authErrorMessage(error, "Failed to delete user"))}`

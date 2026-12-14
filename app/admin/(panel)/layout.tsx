@@ -9,6 +9,10 @@ export const metadata = {
   robots: { index: false, follow: false },
 };
 
+// Admin routes are session-gated and always dynamic — they are allowed
+// to block navigations rather than produce an instant static shell.
+export const instant = false;
+
 const navItems = [
   { href: "/admin", label: "Dashboard" },
   { href: "/admin/projects", label: "Projects" },
