@@ -25,13 +25,7 @@ async function DashboardStats() {
       icon: Wrench,
       description: "Service pages and homepage cards",
     },
-    {
-      title: "SEO Pages",
-      count: seoPages.length,
-      href: "/admin/seo",
-      icon: FileSearch,
-      description: "Titles, descriptions & OG data per route",
-    },
+  
   ];
 
   return (
